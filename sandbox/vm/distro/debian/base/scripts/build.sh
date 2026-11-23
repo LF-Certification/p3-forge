@@ -9,3 +9,4 @@ apt-get purge -y "linux-image-cloud-$arch"
 dpkg --purge --force-depends $(dpkg -l | awk '/linux-image.*cloud/ {print $2}')
 
 p3forge::base
+p3forge::persistent_overlay

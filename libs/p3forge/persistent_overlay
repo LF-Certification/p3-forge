@@ -1,0 +1,157 @@
+# shellcheck shell=bash
+
+# Make the VM's persistent storage the writable layer of / when it is attached.
+# The operator attaches that disk with the serial "state"; without it the VM
+# boots as before. Debian only: it needs initramfs-tools, and Ubuntu 26.04
+# generates its initramfs with dracut, which ignores /etc/initramfs-tools.
+function p3forge::persistent_overlay() {
+os="$(grep '^ID=' /etc/os-release | sed 's/ID=//')"
+case "$os" in
+	debian) ;;
+	ubuntu)
+	echo "p3forge::persistent_overlay: ubuntu is not supported yet: it builds its initramfs with dracut, which ignores the initramfs-tools hook" >&2
+	exit 1
+	;;
+	*)
+	echo "p3forge::persistent_overlay: $os is not supported yet (Debian only)" >&2
+	exit 1
+	;;
+esac
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y --no-install-recommends overlayroot e2fsprogs busybox
+
+# overlayroot and the premount hook need busybox's sh and mount. With
+# BUSYBOX=auto and no busybox installed, initramfs-tools falls back to klibc
+# utilities, which lack dirname and cannot mount the backing device.
+if grep -q '^BUSYBOX=' /etc/initramfs-tools/initramfs.conf; then
+	sed -i 's/^BUSYBOX=.*/BUSYBOX=y/' /etc/initramfs-tools/initramfs.conf
+else
+	echo 'BUSYBOX=y' >>/etc/initramfs-tools/initramfs.conf
+fi
+
+# The premount hook decides at boot. A root-level overlayroot setting would
+# override it, so drop the packaged default.
+sed -i '/^overlayroot=/d' /etc/overlayroot.conf
+
+# With BUSYBOX=y the initramfs's mke2fs is a busybox applet that cannot make
+# ext4, so ship the real one under its own name for the premount hook.
+cat >/etc/initramfs-tools/hooks/persistent-overlay <<'HOOK'
+#!/bin/sh
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in
+prereqs)
+    prereqs
+    exit 0
+    ;;
+esac
+. /usr/share/initramfs-tools/hook-functions
+copy_exec /sbin/mke2fs /sbin/mke2fs.e2fsprogs
+HOOK
+chmod 0755 /etc/initramfs-tools/hooks/persistent-overlay
+
+mkdir -p /etc/initramfs-tools/scripts/local-premount
+cat >/etc/initramfs-tools/scripts/local-premount/persistent-overlay <<'PREMOUNT'
+#!/bin/sh
+# initramfs local-premount hook. When the VM's persistent storage disk is
+# attached (serial "state"), format it if blank and enable overlayroot on it;
+# otherwise leave overlayroot disabled so the VM boots normally.
+
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in
+prereqs)
+    prereqs
+    exit 0
+    ;;
+esac
+
+SERIAL="state"
+BYID_DIR="${OVERLAY_BYID_DIR:-/dev/disk/by-id}"
+CONF="${OVERLAY_OVERLAY_CONF:-/conf/conf.d/overlayroot}"
+
+# The operator attaches the persistent storage at power-on with the serial
+# "state", and udev links it as virtio-state. Let udev finish its queue, as
+# initramfs-tools does before it looks for the root device, then look once:
+# polling would only delay every boot of a VM without the disk.
+[ -r /scripts/functions ] && . /scripts/functions
+command -v wait_for_udev >/dev/null 2>&1 && wait_for_udev 10
+
+disk="$BYID_DIR/virtio-$SERIAL"
+if [ ! -e "$disk" ]; then
+    echo "overlay: no disk with serial $SERIAL, booting without the overlay" >&2
+    exit 0
+fi
+
+if ! blkid "$disk" >/dev/null 2>&1; then
+    # mke2fs.e2fsprogs is the real e2fsprogs binary shipped by the
+    # persistent-overlay initramfs hook; the initramfs's own mke2fs is busybox's,
+    # which cannot make ext4.
+    if ! mke2fs.e2fsprogs -F -q -t ext4 "$disk"; then
+        echo "overlay: formatting $disk failed, booting without the overlay" >&2
+        exit 0
+    fi
+fi
+
+# Parameter expansion, not dirname, so the hook does not depend on which
+# utilities the initramfs ships.
+mkdir -p "${CONF%/*}"
+echo "overlayroot=\"device:dev=$disk,timeout=30\"" >"$CONF"
+echo "overlay: using $disk as the writable layer" >&2
+exit 0
+PREMOUNT
+chmod 0755 /etc/initramfs-tools/scripts/local-premount/persistent-overlay
+update-initramfs -u -k all
+
+# The listing goes to a file: the build traces every command, and a variable
+# holding the whole listing becomes one trace line too long for the build log.
+listing=$(mktemp)
+for initrd in /boot/initrd.img-*; do
+	lsinitramfs "$initrd" >"$listing"
+	for want in scripts/local-premount/persistent-overlay scripts/init-bottom/overlayroot bin/busybox sbin/mke2fs.e2fsprogs; do
+		if ! grep -q "$want" "$listing"; then
+			echo "$initrd is missing $want" >&2
+			rm -f "$listing"
+			exit 1
+		fi
+	done
+done
+rm -f "$listing"
+
+# overlayroot rewrites the fstab entry for / as an overlay with lowerdir=
+# options, which systemd-remount-fs cannot re-apply, so / can stay read-only
+# from the "ro" on the kernel command line and every service that writes fails.
+# Name the source and type so mount does not merge the fstab options back in.
+cat >/etc/systemd/system/persistent-overlay-rw.service <<'UNIT'
+[Unit]
+Description=Remount the overlay root read-write
+DefaultDependencies=no
+ConditionPathExists=/media/root-ro
+Before=local-fs-pre.target systemd-tmpfiles-setup.service cloud-init-local.service cloud-init-main.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mount -o remount,rw -t overlay overlay /
+
+[Install]
+WantedBy=sysinit.target
+UNIT
+systemctl enable persistent-overlay-rw.service
+
+# The persistent storage carries /etc and /var/lib/cloud across VM restarts, but
+# KubeVirt gives each start a new MAC address. cloud-init writes its network
+# config only for a new instance, so the first boot's config, which matches the
+# old MAC, would leave the NIC down on every later start. Re-apply it each boot.
+cat >/etc/cloud/cloud.cfg.d/99-persistent-overlay-network.cfg <<'CFG'
+updates:
+  network:
+    when: ["boot"]
+CFG
+
+cleanup::postbuild
+}
+
+# vim: syntax=bash

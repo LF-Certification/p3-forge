@@ -18,6 +18,10 @@ sandbox/
         └── tekton/       # K3s with Tekton Pipelines and tkn
 ```
 
+## Persistent Storage
+
+The Debian image, and the Kubernetes images built on it, can use a VM's persistent storage as the writable layer of `/`. `libs/p3forge/persistent_overlay` installs `overlayroot` and an initramfs hook in the distro images. At boot the hook looks for the disk with the serial `state` (the disk the sandbox operator attaches for `persistentStorage` in a `sandbox.yaml`), formats it if it is blank, and enables the overlay. Without that disk the hook boots the VM normally. The Ubuntu and `centos-bootc` images have no overlay: Ubuntu 26.04 builds its initramfs with dracut, which ignores the initramfs-tools hook.
+
 ## Image Categories
 
 ### Distro Images (`sandbox/vm/distro/`)
