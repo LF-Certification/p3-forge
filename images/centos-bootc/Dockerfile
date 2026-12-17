@@ -63,7 +63,7 @@ COPY --from=module-builder /out/ /
 COPY root/ /
 
 RUN rpm -q openssh-server sudo && \
-    dnf -y --setopt=install_weak_deps=False install buildah cloud-init podman && \
+    dnf -y --setopt=install_weak_deps=False install buildah cloud-init podman systemd-resolved && \
     dnf clean all && \
     rm -rf /var/cache/dnf /var/cache/ldconfig /var/lib/dnf /var/lib/cloud \
       /var/lib/rhsm /var/roothome/buildinfo /var/log/* /run/* /tmp/*
@@ -97,6 +97,7 @@ RUN set -e; \
     modinfo -k "${kver}" 9p 9pnet 9pnet_virtio; \
     dracut --force --no-hostonly --reproducible \
       "/usr/lib/modules/${kver}/initramfs.img" "${kver}"; \
-    rm -rf /var/log/* /var/tmp/* /var/cache/ldconfig /tmp/* /run/*
+    rm -rf /var/log/* /var/tmp/* /var/cache/ldconfig /var/lib/containers \
+      /var/lib/tpm2-tss /var/lib/systemd/catalog /var/lib/systemd/random-seed /tmp/* /run/*
 
 RUN bootc container lint --fatal-warnings
